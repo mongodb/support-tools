@@ -86,14 +86,15 @@ function runFixEmbeddedBucketIdControlMinMismatchProcedure() {
   setUp();
   let cursor = bucketsColl.find({}, {_id: true, control: true});
 
-  // Mismatched timestamp buckets will have different types for their
-  // control.min.parameter and control.max.parameter due to type ordering.
-  // Iterate through all buckets, checking if the control.min and control.max
-  // types match. If they do not match, re-insert the bucket.
+  // Iterate through all buckets, comparing the timestamp embedded in the bucket
+  // _id against control.min's time field. The time field is named after the
+  // collection's timeField, not hardcoded. If they do not match, re-insert the
+  // bucket.
   while (cursor.hasNext()) {
     const bucket = cursor.next();
     const oidTimestamp = new Date(bucket._id.getTimestamp()).getTime();
-    const controlMinTimestamp = new Date(bucket.control.min.t).getTime();
+    const controlMinTimestamp =
+        new Date(bucket.control.min[tsOptions.timeField]).getTime();
 
     // If this collection has extended-range measurements, we cannot assert that
     // the minTimestamp matches the embedded timestamp.
@@ -111,7 +112,17 @@ function reinsertMeasurementsFromBucket(bucketId) {
   print('Re-inserting measurements from bucket ' + bucketId + '...\n');
 
   // Prevent concurrent changes on this bucket by setting control.closed.
-  bucketColl.updateOne({_id: bucketId}, {$set: {'control.closed': true}});
+  // Versions with the strict bucket validator reject this update for the
+  // mismatched buckets this script targets. That rejection is safe to continue
+  // past: the same validation rejects any insert that would re-open the bucket,
+  // so it cannot change while it is being re-inserted.
+  try {
+    bucketColl.updateOne({_id: bucketId}, {$set: {'control.closed': true}});
+  } catch (e) {
+    if (!isStrictBucketValidationError(e)) {
+      throw e;
+    }
+  }
 
   // Get the measurements from the bucket that has a mismatched embedded bucket
   // id timestamp and control.min timestamp.
@@ -184,6 +195,12 @@ function reinsertMeasurementsFromBucket(bucketId) {
       continue;
     }
   } while (hasTransientError);
+}
+
+function isStrictBucketValidationError(e) {
+  const message = (e.message || '').toString();
+  return message.includes('Mismatch between the embedded timestamp') ||
+      message.includes('failed consistency check');
 }
 
 function shouldRetryTxnOnTransientError(e) {
