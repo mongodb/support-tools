@@ -49,6 +49,10 @@ if (listCollectionsRes.length != 0) {
 const mismatchEmbeddedIdTimestampMsg =
     'Mismatch between the embedded timestamp';
 
+// Versions up to 8.x report this mismatch with log id 6698300; later versions
+// report it with log id 11634800.
+const mismatchLogIds = ['6698300', '11634800'];
+
 const GetLogResult = Object.freeze({
   successTrue: 'successTrue',
   successFalse: 'successFalse',
@@ -211,11 +215,15 @@ function shouldRetryTxnOnTransientError(e) {
   return false;
 }
 
+function includesMismatchLogId(message) {
+  return mismatchLogIds.some(id => message.includes(id));
+}
+
 function checkValidateResForEmbeddedBucketIdControlMinMismatch(validateRes) {
   return (validateRes.errors.length != 0 &&
-          validateRes.errors.some(x => x.includes('6698300'))) ||
+          validateRes.errors.some(x => includesMismatchLogId(x))) ||
       (validateRes.warnings.length != 0 &&
-       validateRes.warnings.some(x => x.includes('6698300')));
+       validateRes.warnings.some(x => includesMismatchLogId(x)));
 }
 
 function checkLogsForEmbeddedBucketIdControlMinMismatch() {
@@ -224,7 +232,7 @@ function checkLogsForEmbeddedBucketIdControlMinMismatch() {
     return (getLogRes.log
                 .filter(
                     line =>
-                        (line.includes('6698300') &&
+                        (includesMismatchLogId(line) &&
                          line.includes(mismatchEmbeddedIdTimestampMsg)))
                 .length > 0) ?
         GetLogResult.successTrue :
