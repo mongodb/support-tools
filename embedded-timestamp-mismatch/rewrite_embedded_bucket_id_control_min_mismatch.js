@@ -49,6 +49,10 @@ if (listCollectionsRes.length != 0) {
 const mismatchEmbeddedIdTimestampMsg =
     'Mismatch between the embedded timestamp';
 
+// Versions up to 8.x report this mismatch with log id 6698300; later versions
+// report it with log id 11634800.
+const mismatchLogIds = ['6698300', '11634800'];
+
 const GetLogResult = Object.freeze({
   successTrue: 'successTrue',
   successFalse: 'successFalse',
@@ -86,14 +90,15 @@ function runFixEmbeddedBucketIdControlMinMismatchProcedure() {
   setUp();
   let cursor = bucketsColl.find({}, {_id: true, control: true});
 
-  // Mismatched timestamp buckets will have different types for their
-  // control.min.parameter and control.max.parameter due to type ordering.
-  // Iterate through all buckets, checking if the control.min and control.max
-  // types match. If they do not match, re-insert the bucket.
+  // Iterate through all buckets, comparing the timestamp embedded in the bucket
+  // _id against control.min's time field. The time field is named after the
+  // collection's timeField, not hardcoded. If they do not match, re-insert the
+  // bucket.
   while (cursor.hasNext()) {
     const bucket = cursor.next();
     const oidTimestamp = new Date(bucket._id.getTimestamp()).getTime();
-    const controlMinTimestamp = new Date(bucket.control.min.t).getTime();
+    const controlMinTimestamp =
+        new Date(bucket.control.min[tsOptions.timeField]).getTime();
 
     // If this collection has extended-range measurements, we cannot assert that
     // the minTimestamp matches the embedded timestamp.
@@ -111,7 +116,17 @@ function reinsertMeasurementsFromBucket(bucketId) {
   print('Re-inserting measurements from bucket ' + bucketId + '...\n');
 
   // Prevent concurrent changes on this bucket by setting control.closed.
-  bucketColl.updateOne({_id: bucketId}, {$set: {'control.closed': true}});
+  // Versions with the strict bucket validator reject this update for the
+  // mismatched buckets this script targets. That rejection is safe to continue
+  // past: the same validation rejects any insert that would re-open the bucket,
+  // so it cannot change while it is being re-inserted.
+  try {
+    bucketColl.updateOne({_id: bucketId}, {$set: {'control.closed': true}});
+  } catch (e) {
+    if (!isStrictBucketValidationError(e)) {
+      throw e;
+    }
+  }
 
   // Get the measurements from the bucket that has a mismatched embedded bucket
   // id timestamp and control.min timestamp.
@@ -186,6 +201,12 @@ function reinsertMeasurementsFromBucket(bucketId) {
   } while (hasTransientError);
 }
 
+function isStrictBucketValidationError(e) {
+  const message = (e.message || '').toString();
+  return message.includes('Mismatch between the embedded timestamp') ||
+      message.includes('failed consistency check');
+}
+
 function shouldRetryTxnOnTransientError(e) {
   if ((e.hasOwnProperty('errorLabels') &&
        e.errorLabels.includes('TransientTransactionError'))) {
@@ -194,11 +215,15 @@ function shouldRetryTxnOnTransientError(e) {
   return false;
 }
 
+function includesMismatchLogId(message) {
+  return mismatchLogIds.some(id => message.includes(id));
+}
+
 function checkValidateResForEmbeddedBucketIdControlMinMismatch(validateRes) {
   return (validateRes.errors.length != 0 &&
-          validateRes.errors.some(x => x.includes('6698300'))) ||
+          validateRes.errors.some(x => includesMismatchLogId(x))) ||
       (validateRes.warnings.length != 0 &&
-       validateRes.warnings.some(x => x.includes('6698300')));
+       validateRes.warnings.some(x => includesMismatchLogId(x)));
 }
 
 function checkLogsForEmbeddedBucketIdControlMinMismatch() {
@@ -207,7 +232,7 @@ function checkLogsForEmbeddedBucketIdControlMinMismatch() {
     return (getLogRes.log
                 .filter(
                     line =>
-                        (line.includes('6698300') &&
+                        (includesMismatchLogId(line) &&
                          line.includes(mismatchEmbeddedIdTimestampMsg)))
                 .length > 0) ?
         GetLogResult.successTrue :
