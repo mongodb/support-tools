@@ -40,7 +40,10 @@ function escapeCsv(value) {
 
 function escapeMarkdown(value) {
   const str = stringifyValue(value);
-  return str.replace(/\|/g, '\\|').replace(/\n/g, '<br>');
+  return str
+    .replace(/\\/g, '\\\\')
+    .replace(/\|/g, '\\|')
+    .replace(/\r\n|\r|\n/g, '<br>');
 }
 
 for (const database of databases) {
