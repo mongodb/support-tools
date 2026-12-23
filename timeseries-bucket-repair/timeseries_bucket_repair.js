@@ -1,5 +1,5 @@
 // ------------------------------------------------------------------------------------
-// This script provides functionality to unconditionally re-write an internal
+// This script provides functionality to safely re-write an unchanged internal
 // time-series bucket. It can be used for most types of logical bucket
 // corruption detected by validate.
 // ------------------------------------------------------------------------------------
@@ -9,9 +9,11 @@
 // return our timeseries options.
 //
 function verifyAndSetupCollsAndGetTSOptions(collName, tempColl) {
-  tsOptions = db.runCommand({listCollections : 1.0, filter : {name : collName}})
-                  .cursor.firstBatch[0]
-                  .options.timeseries;
+  const collOptions =
+      db.runCommand({listCollections : 1.0, filter : {name : collName}})
+          .cursor.firstBatch[0]
+          .options;
+  const tsOptions = collOptions.timeseries;
 
   if (tsOptions === undefined) {
     throw ('Collection "' + collName + '" is not a timeseries collection.');
@@ -34,7 +36,11 @@ function verifyAndSetupCollsAndGetTSOptions(collName, tempColl) {
     db.getCollection(tempColl).drop();
   }
 
-  db.createCollection(tempColl, {timeseries : tsOptions});
+  const createOptions = {timeseries : tsOptions};
+  if (collOptions.collation !== undefined) {
+    createOptions.collation = collOptions.collation;
+  }
+  db.createCollection(tempColl, createOptions);
   return tsOptions;
 }
 
@@ -48,13 +54,15 @@ function repairBucketByReinsertMeasurements(bucketId, collName, tempColl,
   tempTimeseriesColl = db.getCollection(tempColl);
   tempTimeseriesBucketsColl = db.getCollection('system.buckets.' + tempColl);
 
-  // Prevent concurrent changes on this bucket by setting control.closed.
-  updateRes = bucketColl.updateOne({_id : bucketId},
-                                   {$set : {'control.closed' : true}});
-  if (updateRes.matchedCount != 1) {
-    print('Bucket ' + bucketId + ' not found, aborting.');
+  // Save the original bucket to use as the final transaction's delete filter.
+  const originalBuckets =
+      bucketColl.aggregate([{$match : {_id : bucketId}}], {promoteValues : false})
+          .toArray();
+  if (originalBuckets.length == 0) {
+    print('Bucket ' + bucketId + ' not found, skipping.');
     return;
   }
+  const originalBucket = originalBuckets[0];
 
   // Get the measurements from the bucket that we want to repair
   let measurements;
@@ -121,7 +129,14 @@ function repairBucketByReinsertMeasurements(bucketId, collName, tempColl,
       const sessionBucketColl =
           session.getDatabase(db.getName())
               .getCollection('system.buckets.' + collName);
-      sessionBucketColl.deleteOne({_id : bucketId});
+      // Match the saved bucket, not just its _id.
+      const deleteRes = sessionBucketColl.deleteOne(originalBucket);
+      if (deleteRes.deletedCount !== 1) {
+        session.abortTransaction();
+        throw new Error('Bucket ' + bucketId +
+                        ' changed or was deleted during repair. Repair aborted; ' +
+                        'rerun the repair to read the current bucket.');
+      }
       const bucketDocs = tempTimeseriesBucketsColl.find().toArray();
       sessionBucketColl.insertMany(bucketDocs);
 
@@ -146,7 +161,7 @@ function repairBucketByReinsertMeasurements(bucketId, collName, tempColl,
 // should be an unused namespace, if it exists its data will be lost.
 //
 function repairTimeseriesBucket(bucketId, collName, tempColl) {
-  tsOptions = verifyAndSetupCollsAndGetTSOptions(collName, tempColl);
+  const tsOptions = verifyAndSetupCollsAndGetTSOptions(collName, tempColl);
 
   if (Array.isArray(bucketId)) {
     for (const bId of bucketId) {
@@ -159,4 +174,9 @@ function repairTimeseriesBucket(bucketId, collName, tempColl) {
   db.getCollection(tempColl).drop();
 
   return true;
+}
+
+function shouldRetryTxnOnTransientError(e) {
+  return Array.isArray(e.errorLabels) &&
+      e.errorLabels.includes('TransientTransactionError');
 }

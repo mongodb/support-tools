@@ -69,16 +69,16 @@ coll.validate();
 }
 ```
 
-# Repair Time Teries Bucket
+# Repair Time Series Bucket
 
 ## Overview of procedure
 
 The script offers a semi-transactional repair of time series buckets. The repair will appear transactional on the time series collection but uses non-transactional steps on a temporary collection internally.
 
 The full steps are as follows for each bucket in the time series collection to repair:
-- Mark bucket as ineligible for writes for inserts, updates and delete operations.
-- Unpack data from bucket and re-pack into new buckets in a temporary time series collection.
-- Transactionally delete the old bucket and insert the new buckets from the temporary collection.
+- Read and retain the entire original bucket, preserving its BSON types.
+- Unpack the bucket by `_id` and re-pack the measurements into new buckets in a temporary time series collection.
+- In the final transaction, delete the old bucket using the entire saved bucket document as the filter. If exactly one bucket was deleted, insert the replacement buckets and commit. Otherwise, abort the transaction. Transient transaction errors are retried automatically. If the original bucket no longer matches the saved document, the script stops; rerun the repair manually to read its current contents.
 - Cleanup the temporary collection.
 
 **Warning**: The temporary collection provided should not exist prior to running this script. As part of the script all existing data in the temporary collection will be deleted. 
